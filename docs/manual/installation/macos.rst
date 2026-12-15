@@ -13,7 +13,9 @@
 MacOS Installation
 ==================
 
-1. Download the |var-project| macOS artifact and move it to the Applications folder
+1. Download the |var-project| macOS artifact and move it to the Applications folder.
+   Choose ``macos-arm64`` for Macs with Apple silicon and ``macos-x64`` for Intel Macs.
+   The in-app updater picks the matching package by itself.
 
 .. image:: ../_static/images/mac_install_move.png
 

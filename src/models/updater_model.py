@@ -28,7 +28,9 @@ import sys
 from threading import Lock
 import hashlib
 import shutil
+import subprocess
 import tarfile
+import tempfile
 import json
 import urllib.parse
 import platform
@@ -139,22 +141,54 @@ def evaluate_update(channel: str, release: dict, currentVersion: str,
     return ""
 
 
-def platform_asset_name(version: str, sysPlatform: str = None, machine: str = None) -> str:
-    sysPlatform = sys.platform if sysPlatform is None else sysPlatform
-    machine = platform.machine() if machine is None else machine
+def normalize_arch(machine: str) -> str:
+    """Maps platform.machine() spellings to the asset suffixes (x64, arm64)."""
     arch = machine.lower()
     if arch in ("amd64", "x86_64"):
-        arch = "x64"
-    elif arch == "aarch64":
-        arch = "arm64"
+        return "x64"
+    if arch in ("aarch64", "arm64"):
+        return "arm64"
+    return arch
 
+
+def macos_hardware_arch() -> str:
+    """The Mac's CPU architecture, also when this process is x64 under Rosetta.
+
+    platform.machine() reports the architecture of the running process, so an
+    x64 build on Apple silicon sees "x86_64" and would never move to the native
+    build. hw.optional.arm64 is 1 on Apple silicon and missing on Intel Macs.
+    """
+    try:
+        result = subprocess.run(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"],
+                                capture_output=True, text=True, timeout=5)
+        if result.returncode == 0 and result.stdout.strip() == "1":
+            return "arm64"
+    except Exception as e:
+        logging.warning(f"Could not query the CPU architecture: {e}")
+    return normalize_arch(platform.machine())
+
+
+def platform_asset_names(version: str, sysPlatform: str = None, machine: str = None) -> list:
+    """The update packages for this machine, most preferred first.
+
+    On macOS, machine is the hardware architecture (see macos_hardware_arch).
+    Apple silicon prefers the native arm64 bundle and falls back to the x64
+    bundle, which runs through Rosetta, for releases built without arm64.
+    """
+    sysPlatform = sys.platform if sysPlatform is None else sysPlatform
     if sysPlatform == "darwin":
-        # Only an x64 bundle is built; it runs on Apple silicon through Rosetta.
-        return f"cyclonedds-insight-{version}-macos-x64.tar.gz"
+        arch = normalize_arch(machine) if machine is not None else macos_hardware_arch()
+        if arch == "arm64":
+            return [f"cyclonedds-insight-{version}-macos-arm64.tar.gz",
+                    f"cyclonedds-insight-{version}-macos-x64.tar.gz"]
+        if arch == "x64":
+            return [f"cyclonedds-insight-{version}-macos-x64.tar.gz"]
+        raise ValueError(f"Unknown platform: {sysPlatform} {arch}")
+    arch = normalize_arch(platform.machine() if machine is None else machine)
     if sysPlatform.startswith("linux"):
-        return f"cyclonedds-insight-{version}-linux-{arch}.tar.gz"
+        return [f"cyclonedds-insight-{version}-linux-{arch}.tar.gz"]
     if sysPlatform.startswith("win"):
-        return f"cyclonedds-insight-{version}-windows-{arch}.exe"
+        return [f"cyclonedds-insight-{version}-windows-{arch}.exe"]
     raise ValueError(f"Unknown platform: {sysPlatform} {arch}")
 
 
@@ -163,6 +197,42 @@ def find_asset(release: dict, assetName: str):
         if asset.get("name") == assetName:
             return asset
     return None
+
+
+def select_asset(release: dict, assetNames: list):
+    """The first of assetNames the release has, or None."""
+    for name in assetNames:
+        asset = find_asset(release, name)
+        if asset is not None:
+            return asset
+    return None
+
+
+def replace_macos_app(packagePath: str, appPath: str):
+    """Swaps the bundle at appPath for the one in the package.
+
+    The bundle is replaced as a whole instead of extracted over the old one, so
+    files of a previous build, e.g. of the other architecture, do not linger.
+    The new bundle takes appPath's name, also when the user renamed the app.
+    """
+    parent = os.path.dirname(appPath)
+    # Staged next to the app, on the same volume, so that renames are atomic.
+    staging = tempfile.mkdtemp(prefix=".cyclonedds-insight-update-", dir=parent)
+    try:
+        with tarfile.open(packagePath, "r:gz") as tar:
+            tar.extractall(staging)
+        newApp = os.path.join(staging, "CycloneDDS Insight.app")
+        if not os.path.isdir(newApp):
+            raise ValueError("The update package contains no CycloneDDS Insight.app")
+        previous = os.path.join(staging, "previous.app")
+        os.rename(appPath, previous)
+        try:
+            os.rename(newApp, appPath)
+        except Exception:
+            os.rename(previous, appPath)
+            raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def verify_digest(filePath: str, digest: str):
@@ -299,10 +369,11 @@ class WorkerThread(QThread):
             self.installCompleted.emit()
 
             version = release_version(release)
-            assetName = platform_asset_name(version)
-            asset = find_asset(release, assetName)
+            assetNames = platform_asset_names(version)
+            asset = select_asset(release, assetNames)
             if asset is None:
-                raise ValueError(f"No update package {assetName} in release {buildId}")
+                raise ValueError(f"No update package {' or '.join(assetNames)} in release {buildId}")
+            assetName = asset["name"]
 
             logging.info(f"Downloading {assetName} from release {buildId} ...")
             temp_dir = QTemporaryDir()
@@ -335,9 +406,8 @@ class WorkerThread(QThread):
             # Install the application
             process = QProcess()
             if sys.platform == "darwin":
-                with tarfile.open(package_path, "r:gz") as tar:
-                    tar.extractall(artifact_dir)
-                logging.info(f"Extracted {package_path} to {artifact_dir}")
+                replace_macos_app(package_path, appPath)
+                logging.info(f"Replaced {appPath} with {assetName}")
                 process.setProgram("sh")
                 process.setArguments(["-c", f"sleep 2 && open \"{appPath}\""])
             elif sys.platform.startswith("linux"):

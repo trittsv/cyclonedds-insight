@@ -13,8 +13,12 @@
 import hashlib
 import json
 import os
+import shutil
+import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtNetwork import QNetworkReply
@@ -151,31 +155,113 @@ class EvaluateUpdateTest(unittest.TestCase):
 class AssetTest(unittest.TestCase):
 
     def test_asset_names_match_the_workflow(self):
-        self.assertEqual(um.platform_asset_name("11.2.0", "linux", "x86_64"),
-                         "cyclonedds-insight-11.2.0-linux-x64.tar.gz")
-        self.assertEqual(um.platform_asset_name("11.2.0", "win32", "AMD64"),
-                         "cyclonedds-insight-11.2.0-windows-x64.exe")
-        self.assertEqual(um.platform_asset_name("11.2.0", "darwin", "x86_64"),
-                         "cyclonedds-insight-11.2.0-macos-x64.tar.gz")
+        self.assertEqual(um.platform_asset_names("11.2.0", "linux", "x86_64"),
+                         ["cyclonedds-insight-11.2.0-linux-x64.tar.gz"])
+        self.assertEqual(um.platform_asset_names("11.2.0", "win32", "AMD64"),
+                         ["cyclonedds-insight-11.2.0-windows-x64.exe"])
+        self.assertEqual(um.platform_asset_names("11.2.0", "darwin", "x86_64"),
+                         ["cyclonedds-insight-11.2.0-macos-x64.tar.gz"])
 
-    def test_apple_silicon_uses_the_x64_bundle(self):
-        self.assertEqual(um.platform_asset_name("11.2.0", "darwin", "arm64"),
-                         "cyclonedds-insight-11.2.0-macos-x64.tar.gz")
+    def test_apple_silicon_prefers_arm64_and_falls_back_to_x64(self):
+        self.assertEqual(um.platform_asset_names("11.2.0", "darwin", "arm64"),
+                         ["cyclonedds-insight-11.2.0-macos-arm64.tar.gz",
+                          "cyclonedds-insight-11.2.0-macos-x64.tar.gz"])
+
+    def test_apple_silicon_picks_the_native_bundle_when_published(self):
+        release = nightly_release()
+        release["assets"].append({"name": "cyclonedds-insight-11.2.0-macos-arm64.tar.gz",
+                                  "browser_download_url": "https://x/macos-arm64"})
+        names = um.platform_asset_names("11.2.0", "darwin", "arm64")
+        self.assertEqual(um.select_asset(release, names)["browser_download_url"], "https://x/macos-arm64")
+
+    def test_apple_silicon_uses_rosetta_bundle_without_arm64_asset(self):
+        names = um.platform_asset_names("11.2.0", "darwin", "arm64")
+        self.assertEqual(um.select_asset(nightly_release(), names)["browser_download_url"], "https://x/macos")
+
+    def test_intel_mac_never_picks_the_arm64_bundle(self):
+        release = nightly_release()
+        release["assets"] = [{"name": "cyclonedds-insight-11.2.0-macos-arm64.tar.gz",
+                              "browser_download_url": "https://x/macos-arm64"}]
+        names = um.platform_asset_names("11.2.0", "darwin", "x86_64")
+        self.assertIsNone(um.select_asset(release, names))
+
+    def test_macos_without_machine_uses_the_hardware_arch(self):
+        with patch.object(um, "macos_hardware_arch", return_value="arm64"):
+            names = um.platform_asset_names("11.2.0", "darwin")
+        self.assertEqual(names[0], "cyclonedds-insight-11.2.0-macos-arm64.tar.gz")
 
     def test_linux_arm_does_not_pick_the_x64_package(self):
-        name = um.platform_asset_name("11.2.0", "linux", "aarch64")
-        self.assertEqual(name, "cyclonedds-insight-11.2.0-linux-arm64.tar.gz")
-        self.assertIsNone(um.find_asset(nightly_release(), name))
+        names = um.platform_asset_names("11.2.0", "linux", "aarch64")
+        self.assertEqual(names, ["cyclonedds-insight-11.2.0-linux-arm64.tar.gz"])
+        self.assertIsNone(um.select_asset(nightly_release(), names))
 
     def test_unknown_platform(self):
         with self.assertRaises(ValueError):
-            um.platform_asset_name("11.2.0", "sunos5", "sparc")
+            um.platform_asset_names("11.2.0", "sunos5", "sparc")
+        with self.assertRaises(ValueError):
+            um.platform_asset_names("11.2.0", "darwin", "ppc")
 
     def test_find_asset_is_exact(self):
         release = nightly_release()
         asset = um.find_asset(release, "cyclonedds-insight-11.2.0-linux-x64.tar.gz")
         self.assertEqual(asset["browser_download_url"], "https://x/linux")
         self.assertIsNone(um.find_asset(release, "cyclonedds-insight-11.1.0-linux-x64.tar.gz"))
+
+
+class MacHardwareArchTest(unittest.TestCase):
+
+    def sysctl(self, returncode, stdout=""):
+        return patch.object(um.subprocess, "run", return_value=SimpleNamespace(returncode=returncode, stdout=stdout))
+
+    def test_x64_build_under_rosetta_reports_apple_silicon(self):
+        with self.sysctl(0, "1\n"), patch.object(um.platform, "machine", return_value="x86_64"):
+            self.assertEqual(um.macos_hardware_arch(), "arm64")
+
+    def test_intel_mac_has_no_arm64_key(self):
+        with self.sysctl(1), patch.object(um.platform, "machine", return_value="x86_64"):
+            self.assertEqual(um.macos_hardware_arch(), "x64")
+
+    def test_failing_query_falls_back_to_the_process_arch(self):
+        with patch.object(um.subprocess, "run", side_effect=OSError("no sysctl")), \
+                patch.object(um.platform, "machine", return_value="arm64"):
+            self.assertEqual(um.macos_hardware_arch(), "arm64")
+
+
+class ReplaceMacAppTest(unittest.TestCase):
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = self.directory.name
+        # A renamed install with a file the new build no longer ships.
+        self.app = os.path.join(self.root, "My Insight.app")
+        os.makedirs(os.path.join(self.app, "Contents"))
+        self.write(os.path.join(self.app, "Contents", "stale-x86_64.so"), "old")
+
+    def write(self, path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def package(self, member="CycloneDDS Insight.app"):
+        source = os.path.join(self.root, "source")
+        os.makedirs(os.path.join(source, member, "Contents"))
+        self.write(os.path.join(source, member, "Contents", "arm64.so"), "new")
+        path = os.path.join(self.root, "package.tar.gz")
+        with tarfile.open(path, "w:gz") as tar:
+            tar.add(os.path.join(source, member), arcname=member)
+        shutil.rmtree(source)
+        return path
+
+    def test_bundle_is_replaced_as_a_whole_under_its_current_name(self):
+        um.replace_macos_app(self.package(), self.app)
+        self.assertEqual(os.listdir(os.path.join(self.app, "Contents")), ["arm64.so"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["My Insight.app", "package.tar.gz"])
+
+    def test_package_without_app_keeps_the_installed_bundle(self):
+        with self.assertRaises(ValueError):
+            um.replace_macos_app(self.package("Other.app"), self.app)
+        self.assertEqual(os.listdir(os.path.join(self.app, "Contents")), ["stale-x86_64.so"])
+        self.assertEqual(sorted(os.listdir(self.root)), ["My Insight.app", "package.tar.gz"])
 
 
 class DigestTest(unittest.TestCase):

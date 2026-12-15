@@ -9,7 +9,8 @@
 #
 # SPDX-License-Identifier: EPL-2.0 OR BSD-3-Clause
 
-# Builds, tests and packages CycloneDDS Insight on Linux, macOS and Windows.
+# Builds, tests and packages CycloneDDS Insight on Linux, macOS (Intel and
+# Apple silicon) and Windows.
 #
 # The in-app updater downloads from GitHub Releases, because workflow
 # artifacts cannot be downloaded without a token:
@@ -57,14 +58,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # arch is the Python/CPU architecture and the suffix of the asset
+          # names; the in-app updater picks its download by it.
           - name: Ubuntu 22.04 x64
             os: ubuntu-22.04
-          # Intel runner on purpose: the x64 app also runs on Apple silicon
-          # through Rosetta, and existing installs expect the macos-x64 asset.
+            arch: x64
+          # Intel Macs, and the asset installs from before arm64 builds expect.
           - name: macOS 15 x64
             os: macos-15-intel
+            arch: x64
+          # Apple silicon, native instead of through Rosetta.
+          - name: macOS 15 arm64
+            os: macos-15
+            arch: arm64
           - name: Windows Server 2022 x64
             os: windows-2022
+            arch: x64
 
     steps:
       - name: Checkout
@@ -74,7 +83,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.10"
-          architecture: x64
+          architecture: ${{ matrix.arch }}
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -258,7 +267,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          tar -czf "release-assets/cyclonedds-insight-${VERSION}-macos-x64.tar.gz" -C dist "CycloneDDS Insight.app"
+          tar -czf "release-assets/cyclonedds-insight-${VERSION}-macos-${{ matrix.arch }}.tar.gz" -C dist "CycloneDDS Insight.app"
 
       - name: Upload packages
         uses: actions/upload-artifact@v7
