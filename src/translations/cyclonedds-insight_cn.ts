@@ -1257,7 +1257,7 @@
     </message>
     <!-- update -->
     <message id="update.artifacts.open">
-        <translation>打开构建产物</translation>
+        <translation>打开发布页面</translation>
     </message>
     <message id="update.available">
         <translation>有新版本可用</translation>

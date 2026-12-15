@@ -1257,7 +1257,7 @@
     </message>
     <!-- update -->
     <message id="update.artifacts.open">
-        <translation>Buildartefacten openen</translation>
+        <translation>Releasepagina openen</translation>
     </message>
     <message id="update.available">
         <translation>Er is een nieuwe versie beschikbaar</translation>

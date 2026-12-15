@@ -46,6 +46,15 @@ def getBuildId() -> str:
     except Exception:
         return "0"
 
+def getUpdateRepository() -> str:
+    """GitHub "owner/repo" whose releases the updater follows."""
+    try:
+        from build_info import CYCLONEDDS_INSIGHT_UPDATE_REPOSITORY
+        return CYCLONEDDS_INSIGHT_UPDATE_REPOSITORY
+    except Exception:
+        # Builds without the entry (Azure DevOps, local) follow upstream.
+        return "eclipse-cyclonedds/cyclonedds-insight"
+
 def getBuildInfoCycloneGitHash() -> str:
     try:
         from build_info import CYCLONEDDS_GIT_HASH

@@ -1,0 +1,367 @@
+#
+# Copyright(c) 2026 Sven Trittler
+#
+# This program and the accompanying materials are made available under the
+# terms of the Eclipse Public License v. 2.0 which is available at
+# http://www.eclipse.org/legal/epl-2.0, or the Eclipse Distribution License
+# v. 1.0 which is available at
+# http://www.eclipse.org/org/documents/edl-v10.php.
+#
+# SPDX-License-Identifier: EPL-2.0 OR BSD-3-Clause
+
+# Builds, tests and packages CycloneDDS Insight on Linux, macOS and Windows.
+#
+# The in-app updater downloads from GitHub Releases, because workflow
+# artifacts cannot be downloaded without a token:
+#   - every push to master refreshes the rolling "nightly" prerelease,
+#   - every version tag creates a draft release with the same assets.
+# The release body of "nightly" carries "build-id:", "version:" and "commit:"
+# lines that the updater parses (src/models/updater_model.py). Keep both in sync.
+
+name: Build
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "*"
+      # Moved by the publish-nightly job; never build it as a release.
+      - "!nightly"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cyclone_ref:
+        description: "CycloneDDS and CycloneDDS-Python ref to build against (default: tag name for tags, master otherwise)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  BUILD_PIPELINE_ID: "github:build.yml"
+  BUILD_ID: ${{ github.run_id }}
+  CYCLONE_CLONE_BRANCH: ${{ inputs.cyclone_ref || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'master' }}
+  NIGHTLY_TAG: nightly
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04 x64
+            os: ubuntu-22.04
+          # Intel runner on purpose: the x64 app also runs on Apple silicon
+          # through Rosetta, and existing installs expect the macos-x64 asset.
+          - name: macOS 15 x64
+            os: macos-15-intel
+          - name: Windows Server 2022 x64
+            os: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+          architecture: x64
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Clone CycloneDDS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p deps
+          for attempt in 1 2 3; do
+            git clone https://github.com/eclipse-cyclonedds/cyclonedds.git --branch "${CYCLONE_CLONE_BRANCH}" deps/cyclonedds && break
+            rm -rf deps/cyclonedds
+            [ "${attempt}" -lt 3 ] && sleep 10 || exit 1
+          done
+
+      - name: Build CycloneDDS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd deps/cyclonedds
+          mkdir -p build
+          cd build
+          cmake -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX=./install \
+                -DENABLE_SSL=off -DENABLE_SECURITY=off ..
+          cmake --build . --config Release --target install --parallel
+
+      - name: Clone CycloneDDS-Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git clone https://github.com/eclipse-cyclonedds/cyclonedds-python.git --branch "${CYCLONE_CLONE_BRANCH}" deps/cyclonedds-python && break
+            rm -rf deps/cyclonedds-python
+            [ "${attempt}" -lt 3 ] && sleep 10 || exit 1
+          done
+
+      - name: Build CycloneDDS-Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CYCLONEDDS_HOME="${PWD}/deps/cyclonedds/build/install"
+          cd deps/cyclonedds-python
+          python -m pip install -e .
+
+      # Qt needs EGL and GL also on the offscreen platform; the Ubuntu runner lacks libEGL.
+      - name: Install Qt runtime libraries for tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libglib2.0-0 libdbus-1-3
+
+      # Unit tests, before packaging so that a failing test stops the build early.
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CYCLONEDDS_HOME="${PWD}/deps/cyclonedds/build/install"
+          export PATH="${PATH}:${CYCLONEDDS_HOME}/bin"
+          export LD_LIBRARY_PATH="${CYCLONEDDS_HOME}/lib:${LD_LIBRARY_PATH:-}"
+          export DYLD_LIBRARY_PATH="${CYCLONEDDS_HOME}/lib"
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+          python -m pytest --junitxml=test-results.xml --cov --cov-report=xml --cov-report=term
+
+      - name: Write coverage summary
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          if [ -f .coverage ]; then
+            python -m coverage report --format=markdown >> "${GITHUB_STEP_SUMMARY}" || true
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.os }}
+          path: |
+            test-results.xml
+            coverage.xml
+          if-no-files-found: ignore
+
+      - name: Generate build_info.py
+        shell: bash
+        env:
+          # Same format as the Azure pipeline: refs/heads/<branch> or refs/tags/<tag>.
+          # For pull requests the source branch, as in Azure.
+          GIT_BRANCH: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+          UPDATE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            echo "CYCLONEDDS_INSIGHT_GIT_HASH_SHORT = \"$(git rev-parse --short HEAD)\""
+            echo "CYCLONEDDS_INSIGHT_GIT_HASH = \"$(git rev-parse HEAD)\""
+            echo "CYCLONEDDS_INSIGHT_GIT_BRANCH = \"${GIT_BRANCH}\""
+            echo "CYCLONEDDS_INSIGHT_BUILD_ID = \"${BUILD_ID}\""
+            echo "CYCLONEDDS_INSIGHT_BUILD_PIPELINE_ID = \"${BUILD_PIPELINE_ID}\""
+            echo "CYCLONEDDS_INSIGHT_UPDATE_REPOSITORY = \"${UPDATE_REPOSITORY}\""
+            echo "CYCLONEDDS_GIT_HASH_SHORT = \"$(git -C deps/cyclonedds rev-parse --short HEAD)\""
+            echo "CYCLONEDDS_GIT_HASH = \"$(git -C deps/cyclonedds rev-parse HEAD)\""
+            echo "CYCLONEDDS_PYTHON_GIT_HASH_SHORT = \"$(git -C deps/cyclonedds-python rev-parse --short HEAD)\""
+            echo "CYCLONEDDS_PYTHON_GIT_HASH = \"$(git -C deps/cyclonedds-python rev-parse HEAD)\""
+          } > src/build_info.py
+          cat src/build_info.py
+
+      - name: Capture version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python src/version.py)"
+          # The updater derives asset names from the release tag, so they must match.
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "${VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match src/version.py (${VERSION})"
+            exit 1
+          fi
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build CycloneDDS Insight
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CYCLONEDDS_HOME="${PWD}/deps/cyclonedds/build/install"
+          export CYCLONEDDS_PYTHON_HOME="${PWD}/deps/cyclonedds-python"
+          export PATH="${PATH}:${CYCLONEDDS_HOME}/bin"
+          export DYLD_LIBRARY_PATH="${CYCLONEDDS_HOME}/lib"
+          export LD_LIBRARY_PATH="${CYCLONEDDS_HOME}/lib:${LD_LIBRARY_PATH:-}"
+          cp -f deps/cyclonedds/etc/cyclonedds.xsd .
+          for lang in en de nl fr jp cn; do
+            pyside6-lrelease "src/translations/cyclonedds-insight_${lang}.ts"
+          done
+          pyside6-rcc resources.qrc -o src/qrc_file.py
+          pyinstaller main.spec --noconfirm --clean
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            pyinstaller src/updater.py --onefile --name Updater -i "NONE" --distpath "./dist/CycloneDDS Insight" --noconsole --noconfirm --clean
+          fi
+
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { $iscc = "iscc.exe" }
+          & $iscc setup.iss "/DTheAppVersion=${env:VERSION}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Move-Item "dist/cyclonedds-insight-${env:VERSION}-windows-x64.exe" release-assets/
+
+      - name: Package Linux tarball and Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          tar -czf "release-assets/cyclonedds-insight-${VERSION}-linux-x64.tar.gz" -C dist "CycloneDDS Insight"
+          ./create_debian_pkg.sh "${VERSION}" amd64
+          mv "dist/cyclonedds-insight_${VERSION}_amd64.deb" release-assets/
+
+      - name: Package macOS app bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          tar -czf "release-assets/cyclonedds-insight-${VERSION}-macos-x64.tar.gz" -C dist "CycloneDDS Insight.app"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.os }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-nightly:
+    name: Publish nightly prerelease
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Never cancel a publish half way; a stale run is skipped by the build-id check below.
+    concurrency:
+      group: publish-nightly
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v7
+        with:
+          pattern: packages-*
+          path: downloaded
+
+      - name: Collect release assets
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find downloaded -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.exe' \) -exec mv {} release-assets/ \;
+          ls -l release-assets
+          VERSION="$(ls release-assets | sed -n 's/^cyclonedds-insight-\(.*\)-linux-x64\.tar\.gz$/\1/p')"
+          test -n "${VERSION}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish nightly
+        shell: bash
+        env:
+          VERSION: ${{ steps.assets.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # A slower, older run must not overwrite a newer nightly.
+          PUBLISHED_ID="$(gh release view "${NIGHTLY_TAG}" --json body -q .body 2>/dev/null \
+                          | sed -n 's/^build-id: *\([0-9][0-9]*\) *$/\1/p' | head -n 1 || true)"
+          if [ -n "${PUBLISHED_ID}" ] && [ "${PUBLISHED_ID}" -gt "${GITHUB_RUN_ID}" ]; then
+            echo "Nightly ${PUBLISHED_ID} is newer than this run (${GITHUB_RUN_ID}); skipping."
+            exit 0
+          fi
+
+          # Point the nightly tag at this commit. GITHUB_TOKEN pushes do not
+          # start workflows, and the tag trigger above excludes it anyway.
+          if gh api "repos/${GH_REPO}/git/ref/tags/${NIGHTLY_TAG}" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${NIGHTLY_TAG}" -f sha="${GITHUB_SHA}" -F force=true > /dev/null
+          else
+            gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${NIGHTLY_TAG}" -f sha="${GITHUB_SHA}" > /dev/null
+          fi
+
+          # The key lines are read by the in-app updater; keep them one per line.
+          cat > notes.md <<EOF
+          Rolling build of the \`master\` branch, refreshed by every push. Not a stable release.
+
+          build-id: ${GITHUB_RUN_ID}
+          version: ${VERSION}
+          commit: ${GITHUB_SHA}
+          EOF
+
+          if ! gh release view "${NIGHTLY_TAG}" > /dev/null 2>&1; then
+            gh release create "${NIGHTLY_TAG}" --verify-tag --prerelease --latest=false \
+              --title "Nightly build" --notes "Publishing ..."
+          fi
+
+          # Assets first, then the body that names their version, then remove
+          # what is stale: a client always finds the assets the body points to.
+          gh release upload "${NIGHTLY_TAG}" release-assets/* --clobber
+          gh release edit "${NIGHTLY_TAG}" --prerelease --latest=false \
+            --title "Nightly build ${VERSION} (${GITHUB_SHA::7})" --notes-file notes.md
+          for asset in $(gh release view "${NIGHTLY_TAG}" --json assets -q '.assets[].name'); do
+            if [ ! -f "release-assets/${asset}" ]; then
+              echo "Removing stale asset ${asset}"
+              gh release delete-asset "${NIGHTLY_TAG}" "${asset}" --yes
+            fi
+          done
+
+  publish-release:
+    name: Publish release draft
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v7
+        with:
+          pattern: packages-*
+          path: downloaded
+
+      - name: Publish release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find downloaded -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.exe' \) -exec mv {} release-assets/ \;
+          ls -l release-assets
+          # A draft is invisible to the updater (releases/latest) until a
+          # maintainer reviews and publishes it. An existing release only
+          # gets its assets refreshed.
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* --verify-tag --draft \
+              --title "${GITHUB_REF_NAME}" --generate-notes
+          fi

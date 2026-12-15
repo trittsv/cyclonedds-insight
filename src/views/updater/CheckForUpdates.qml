@@ -48,15 +48,16 @@ SecondaryWindow {
     maximumWidth: mobileWindow ? 16777215 : updateCheckWidth
     maximumHeight: mobileWindow ? 16777215 : updateCheckHeight
 
-    property string organization: "eclipse-cyclonedds"
-    property string project: "cyclonedds-insight"
-    property string branch: "refs/heads/master" // only master branch for now!
+    // GitHub owner and repository whose releases the updater follows.
+    property string organization: updaterModel.getRepositoryOwner()
+    property string project: updaterModel.getRepositoryName()
     property bool checkedForUpdate: false
     property bool updateCheckRunning: false
     property string lastUpdateTime: ""
     property bool updateAvailable: false
     property bool updateError: false
-    property string newBuildId: "0"
+    // Release tag of the available update: "nightly" or a version.
+    property string newBuildId: ""
 
     function proxyAuthRequired() {
         checkForUpdatesWindow.close()
@@ -81,7 +82,7 @@ SecondaryWindow {
             updateCheckRunning = false
             checkedForUpdate = true
             updateAvailable = newBuildIdFromModel !== ""
-            newBuildId = updateAvailable ? newBuildIdFromModel : "0"
+            newBuildId = newBuildIdFromModel
             updateError = false
             lastUpdateTime = new Date().toLocaleString()
         }
@@ -200,10 +201,9 @@ SecondaryWindow {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
                             onClicked: Qt.openUrlExternally(
-                                "https://dev.azure.com/" + organization + "/"
-                                + project + "/_build/results?buildId="
-                                + newBuildId
-                                + "&view=artifacts&type=publishedArtifacts")
+                                "https://github.com/" + organization + "/"
+                                + project + "/releases/tag/"
+                                + encodeURIComponent(newBuildId))
                         }
                     }
                 }

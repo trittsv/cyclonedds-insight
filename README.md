@@ -7,7 +7,7 @@
 # CycloneDDS Insight
 
 ***Looking for binaries?***
-- The latest master build can be downloaded [here](https://dev.azure.com/eclipse-cyclonedds/cyclonedds-insight/_build?definitionId=19&repositoryFilter=8&branchFilter=1200%2C1200%2C1200%2C1200&statusFilter=succeeded) click on latest build / "4 published".
+- The latest master build is the [nightly prerelease](https://github.com/eclipse-cyclonedds/cyclonedds-insight/releases/tag/nightly) (see attached assets).
 - Released versions are available on the [GitHub Releases](https://github.com/eclipse-cyclonedds/cyclonedds-insight/releases) page (see attached assets).
 
 ## Overview
@@ -39,8 +39,13 @@ Features:
 
 For windows use the `.bat` alternatives.
 
-The CI pipeline runs the unit tests on Linux, macOS and Windows before
-packaging and publishes the test results and the coverage report.
+The CI pipeline (`.github/workflows/build.yml`) runs the unit tests on Linux,
+macOS and Windows before packaging and uploads the test results and the
+coverage report. Pushes to `master` refresh the `nightly` prerelease and
+version tags create a draft release; the in-app updater downloads from these
+GitHub Releases. The Azure DevOps pipelines (`azure-pipelines.yml`, `.azure/`)
+still run during the transition so that installs which predate the GitHub
+updater can update to a build that contains it.
 
 ## How to build
 

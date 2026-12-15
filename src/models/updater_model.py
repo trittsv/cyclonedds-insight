@@ -23,14 +23,161 @@ from PySide6.QtWidgets import QApplication
 from loguru import logger as logging
 import requests
 import os
+import re
 import sys
 from threading import Lock
-import zipfile
+import hashlib
 import shutil
 import tarfile
 import json
 import urllib.parse
 import platform
+
+
+# Updates come from GitHub Releases of this repository (overridable per build
+# through build_info.CYCLONEDDS_INSIGHT_UPDATE_REPOSITORY, e.g. for forks).
+# - Tag builds (refs/tags/<version>) follow the release channel: the latest
+#   published, non-prerelease release.
+# - All other builds follow the nightly channel: the rolling "nightly"
+#   prerelease, which .github/workflows/build.yml refreshes on every master
+#   build. Its body carries "build-id:", "version:" and "commit:" lines.
+DEFAULT_UPDATE_REPOSITORY = "eclipse-cyclonedds/cyclonedds-insight"
+GITHUB_API = "https://api.github.com"
+NIGHTLY_TAG = "nightly"
+MASTER_BRANCH = "refs/heads/master"
+RELEASE_CHANNEL = "release"
+NIGHTLY_CHANNEL = "nightly"
+USER_AGENT = b"CycloneDDS-Insight-Updater"
+
+
+def select_channel(currentBranch: str) -> str:
+    if currentBranch.startswith("refs/tags/"):
+        return RELEASE_CHANNEL
+    return NIGHTLY_CHANNEL
+
+
+def release_url(repository: str, channel: str) -> str:
+    if channel == RELEASE_CHANNEL:
+        return f"{GITHUB_API}/repos/{repository}/releases/latest"
+    return f"{GITHUB_API}/repos/{repository}/releases/tags/{NIGHTLY_TAG}"
+
+
+def release_by_tag_url(repository: str, tag: str) -> str:
+    return f"{GITHUB_API}/repos/{repository}/releases/tags/{urllib.parse.quote(tag)}"
+
+
+def parse_version(text: str):
+    """Returns the version as a tuple of ints, or None if it is not x.y.z-like."""
+    text = (text or "").strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    if not re.fullmatch(r"\d+(\.\d+)*", text):
+        return None
+    parts = [int(part) for part in text.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def is_newer_version(candidate: str, current: str) -> bool:
+    candidateVersion = parse_version(candidate)
+    currentVersion = parse_version(current)
+    if candidateVersion is None:
+        return False
+    if currentVersion is None:
+        return True
+    return candidateVersion > currentVersion
+
+
+def parse_release_metadata(body: str) -> dict:
+    """Reads the "key: value" lines that the nightly release body carries."""
+    metadata = {}
+    for line in (body or "").splitlines():
+        match = re.fullmatch(r"\s*([a-z][a-z-]*):\s*(\S+)\s*", line)
+        if match and match.group(1) not in metadata:
+            metadata[match.group(1)] = match.group(2)
+    return metadata
+
+
+def _to_int(value) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def release_version(release: dict) -> str:
+    """The version the release's asset names carry."""
+    if release.get("tag_name") == NIGHTLY_TAG:
+        version = parse_release_metadata(release.get("body", "")).get("version", "")
+    else:
+        version = release.get("tag_name", "")
+    if parse_version(version) is None:
+        raise ValueError(f"Release {release.get('tag_name')} has no valid version: {version!r}")
+    return version.lstrip("vV")
+
+
+def evaluate_update(channel: str, release: dict, currentVersion: str,
+                    currentBuildId: str, currentBranch: str) -> str:
+    """Returns the release tag to update to, or "" when up to date."""
+    if release.get("draft"):
+        return ""
+    tag = release.get("tag_name", "")
+    if channel == RELEASE_CHANNEL:
+        if release.get("prerelease"):
+            return ""
+        return tag if is_newer_version(tag, currentVersion) else ""
+
+    metadata = parse_release_metadata(release.get("body", ""))
+    if "build-id" not in metadata:
+        raise ValueError("Nightly release has no build-id")
+    latestBuildId = _to_int(metadata["build-id"])
+    # Azure DevOps build ids are far smaller than GitHub run ids, so builds
+    # from the old pipeline always see the first GitHub nightly as newer.
+    if latestBuildId > _to_int(currentBuildId) or currentBranch != MASTER_BRANCH:
+        return tag
+    return ""
+
+
+def platform_asset_name(version: str, sysPlatform: str = None, machine: str = None) -> str:
+    sysPlatform = sys.platform if sysPlatform is None else sysPlatform
+    machine = platform.machine() if machine is None else machine
+    arch = machine.lower()
+    if arch in ("amd64", "x86_64"):
+        arch = "x64"
+    elif arch == "aarch64":
+        arch = "arm64"
+
+    if sysPlatform == "darwin":
+        # Only an x64 bundle is built; it runs on Apple silicon through Rosetta.
+        return f"cyclonedds-insight-{version}-macos-x64.tar.gz"
+    if sysPlatform.startswith("linux"):
+        return f"cyclonedds-insight-{version}-linux-{arch}.tar.gz"
+    if sysPlatform.startswith("win"):
+        return f"cyclonedds-insight-{version}-windows-{arch}.exe"
+    raise ValueError(f"Unknown platform: {sysPlatform} {arch}")
+
+
+def find_asset(release: dict, assetName: str):
+    for asset in release.get("assets", []):
+        if asset.get("name") == assetName:
+            return asset
+    return None
+
+
+def verify_digest(filePath: str, digest: str):
+    """Checks a GitHub asset digest ("sha256:<hex>"); other or no digests are skipped."""
+    if not digest or not digest.startswith("sha256:"):
+        logging.info("No sha256 digest published for the asset, skipping verification")
+        return
+    expected = digest.split(":", 1)[1].lower()
+    sha = hashlib.sha256()
+    with open(filePath, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(chunk)
+    if sha.hexdigest() != expected:
+        raise ValueError("Downloaded update does not match its published checksum")
+    logging.info("Checksum of the downloaded update verified")
 
 
 class WorkerThread(QThread):
@@ -116,6 +263,13 @@ class WorkerThread(QThread):
 
     @Slot(str, str, str)
     def downloadFile(self, organization, project, buildId):
+        """Downloads and installs a GitHub release.
+
+        organization/project are the GitHub owner/repository and buildId is
+        the release tag ("nightly" or a version). The names stay as they were
+        for the Azure DevOps updater, because QML and the Linux Updater
+        command line (--organization/--project/--buildId) use them.
+        """
         try:
             proxy = self.setupProxy()
             if proxy:
@@ -123,10 +277,14 @@ class WorkerThread(QThread):
             else:
                 logging.info("No proxy for download")
 
-            url = f"https://dev.azure.com/{organization}/{project}/_apis/build/builds/{buildId}/artifacts?api-version=7.0"
+            url = release_by_tag_url(f"{organization}/{project}", buildId)
+            logging.info(f"Fetching release: {url}")
             response = None
             try:
-                response = requests.get(url, proxies=proxy)
+                response = requests.get(url, proxies=proxy, timeout=30, headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": USER_AGENT.decode(),
+                })
             except Exception as e:
                 errorMsg = str(e)
                 if "407" in errorMsg:
@@ -135,118 +293,79 @@ class WorkerThread(QThread):
                 raise ValueError(errorMsg)
 
             response.raise_for_status()
-
-            data = response.json()
+            release = response.json()
+            logging.debug(f"Release response: {release}")
 
             self.installCompleted.emit()
-            logging.debug(f"Artifacts response: {data}")
 
-            if "value" in data:
-                targetName = None
-                for artifact in data["value"]:
-                    if "name" in artifact:
-                        artifactName = artifact["name"]
+            version = release_version(release)
+            assetName = platform_asset_name(version)
+            asset = find_asset(release, assetName)
+            if asset is None:
+                raise ValueError(f"No update package {assetName} in release {buildId}")
 
-                        arch = platform.machine().lower()
-                        if arch == "amd64" or arch == "x86_64":
-                            arch = "x64"
+            logging.info(f"Downloading {assetName} from release {buildId} ...")
+            temp_dir = QTemporaryDir()
+            temp_dir.setAutoRemove(False)
+            if temp_dir.isValid():
+                path = temp_dir.path()
+                logging.debug(f"Temporary folder created at: {path}")
+            else:
+                raise SystemError("Failed to create temporary folder")
+            package_path = os.path.join(path, assetName)
+            self._download_file(asset["browser_download_url"], package_path)
 
-                        if sys.platform.startswith("linux"):
-                            logging.info("Running on Linux")
-                            if arch in artifactName.lower():
-                                targetName = "linux"
-                        elif sys.platform == "darwin":
-                            logging.info("Running on macOS")
-                            # on mac os the arch does not matter because of rosetta.
-                            targetName = "macos"
-                        elif sys.platform.startswith("win"):
-                            logging.info("Running on Windows")
-                            if arch in artifactName.lower():
-                                targetName = "windows"
-                        else:
-                            logging.info(f"Unknown platform: {sys.platform} {arch}")
-                            raise ValueError(f"Unknown platform: {sys.platform} {arch}")
+            self.installCompleted.emit()
+            self.message.emit("Verifying ...")
+            verify_digest(package_path, asset.get("digest", ""))
 
-                        if targetName in artifactName.lower():
-                            logging.info(f"saw artifact: {artifactName} for platform: {targetName} {arch}")
-                            break
+            appPath = self.appDir
+            if self.appDir == "":
+                appPath = sys._MEIPASS
+            if appPath.endswith("/Contents/Frameworks"):
+                appPath = appPath[:appPath.rfind("/Contents/Frameworks")]
 
-                logging.info(f"Downloading artifact for platform: {targetName} ...")
-                if targetName and "resource" in artifact:
-                    download_url = artifact["resource"]["downloadUrl"]
-                    file_name = artifactName + ".zip"
-                    temp_dir = QTemporaryDir()
-                    temp_dir.setAutoRemove(False)
-                    if temp_dir.isValid():
-                        path = temp_dir.path()
-                        logging.debug(f"Temporary folder created at: {path}")
-                    else:
-                        raise SystemError("Failed to create temporary folder")
-                    file_path = os.path.join(path, file_name)
-                    self._download_file(download_url, file_path)
+            logging.debug(f"appPath={appPath}")
+            artifact_dir = os.path.dirname(appPath)
+            logging.debug(f"Artifact directory: {artifact_dir}")
 
-                    self.installCompleted.emit()
-                    self.message.emit("Extracting ...")
+            self.installCompleted.emit()
+            self.message.emit("Installing ...")
 
-                    with zipfile.ZipFile(file_path, 'r') as zip_ref:
-                        zip_ref.extractall(path)
-                    logging.info(f"Unzipped artifact to: {path}")
+            # Install the application
+            process = QProcess()
+            if sys.platform == "darwin":
+                with tarfile.open(package_path, "r:gz") as tar:
+                    tar.extractall(artifact_dir)
+                logging.info(f"Extracted {package_path} to {artifact_dir}")
+                process.setProgram("sh")
+                process.setArguments(["-c", f"sleep 2 && open \"{appPath}\""])
+            elif sys.platform.startswith("linux"):
+                tempUnarchivedFolder = QTemporaryDir()
+                logging.info(f"Extract {package_path} to {tempUnarchivedFolder.path()}")
+                with tarfile.open(package_path, "r:gz") as tar:
+                    tar.extractall(tempUnarchivedFolder.path())
+                logging.info(f"Copy files to {artifact_dir}")
+                shutil.copytree(tempUnarchivedFolder.path(), artifact_dir, dirs_exist_ok=True)
+                logging.info(f"Copy done")
+                appPath = f"{appPath}{os.sep}CycloneDDS Insight"
+                process.setProgram(appPath)
+            elif sys.platform.startswith("win"):
+                # Windows installer install and launch the application on the same call
+                process.setProgram(package_path)
+                process.setArguments(["/SP-", "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/NOCANCEL"])
 
-                    # Extract .tar.gz files in the artifact directory
-                    appPath = self.appDir
-                    if self.appDir == "":
-                        appPath = sys._MEIPASS
-                    if appPath.endswith("/Contents/Frameworks"):
-                        appPath = appPath[:appPath.rfind("/Contents/Frameworks")]
+            # Launch the application
+            self.installCompleted.emit()
+            self.message.emit("Launch ...")
+            logging.info(f"Launching the new application instance...")
+            success = process.startDetached()
+            if not success:
+                logging.error("Failed to launch the new application instance.")
+                raise ValueError("Failed to launch the new application instance.")
 
-                    logging.debug(f"appPath={appPath}")
-                    artifact_dir = os.path.dirname(appPath)
-                    logging.debug(f"Artifact directory: {artifact_dir}")
-
-                    tar_gz_path = os.path.join(path, artifactName)
-                    pkgFileEnding = ".exe" if sys.platform.startswith("win") else ".tar.gz"
-                    tar_gz_path = os.path.join(tar_gz_path, f"{artifactName}{pkgFileEnding}")
-
-                    self.installCompleted.emit()
-                    self.message.emit("Installing ...")
-
-                    # Install the application
-                    process = QProcess()
-                    if sys.platform == "darwin":
-                        with tarfile.open(tar_gz_path, "r:gz") as tar:
-                            tar.extractall(artifact_dir)
-                        logging.info(f"Extracted {tar_gz_path} to {artifact_dir}")
-                        process.setProgram("sh")
-                        process.setArguments(["-c", f"sleep 2 && open \"{appPath}\""])
-                    elif sys.platform.startswith("linux"):
-                        tempUnarchivedFolder = QTemporaryDir()
-                        logging.info(f"Extract {tar_gz_path} to {tempUnarchivedFolder.path()}")
-                        with tarfile.open(tar_gz_path, "r:gz") as tar:
-                            tar.extractall(tempUnarchivedFolder.path())
-                        logging.info(f"Copy files to {artifact_dir}")
-                        shutil.copytree(tempUnarchivedFolder.path(), artifact_dir, dirs_exist_ok=True)
-                        logging.info(f"Copy done")
-                        appPath = f"{appPath}{os.sep}CycloneDDS Insight"
-                        process.setProgram(appPath)
-                    elif sys.platform.startswith("win"):
-                        # Windows installer install and launch the application on the same call
-                        process.setProgram(tar_gz_path)
-                        process.setArguments(["/SP-", "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/NOCANCEL"])
-
-                    # Launch the application
-                    self.installCompleted.emit()
-                    self.message.emit("Launch ...")
-                    logging.info(f"Launching the new application instance...")
-                    success = process.startDetached()
-                    if not success:
-                        logging.error("Failed to launch the new application instance.")
-                        raise ValueError("Failed to launch the new application instance.")
-
-                    logging.info("Update success")
-                    self.success = True
-
-                else:
-                    logging.error("No suitable artifact found for platform.")
+            logging.info("Update success")
+            self.success = True
 
         except Exception as e:
             self.error.emit(str(e))
@@ -267,7 +386,8 @@ class UpdaterModel(QObject):
 
     workerSetProxyCredentialsSignal = Signal(str, str)
 
-    def __init__(self, pipelineId, buildId, currentBranch, parent=None):
+    def __init__(self, pipelineId, buildId, currentBranch, parent=None,
+                 currentVersion=None, repository=None):
         super().__init__(parent)
         self.worker = None
         self.proxyUsername = ""
@@ -276,17 +396,33 @@ class UpdaterModel(QObject):
         self.proxy = QNetworkProxy()
         self.manager = QNetworkAccessManager()
 
-        # Azure DevOps project details
-        self.organization = "eclipse-cyclonedds"
-        self.project = "cyclonedds-insight"
-        self.masterBranch = "refs/heads/master"
-        if currentBranch.startswith("refs/tags/"):
-            self.masterBranch = currentBranch
+        if currentVersion is None:
+            from version import CYCLONEDDS_INSIGHT_VERSION
+            currentVersion = CYCLONEDDS_INSIGHT_VERSION
+        if repository is None:
+            from utils import build_info_helper
+            repository = build_info_helper.getUpdateRepository()
+        if repository.count("/") != 1:
+            logging.warning(f"Invalid update repository {repository!r}, using {DEFAULT_UPDATE_REPOSITORY}")
+            repository = DEFAULT_UPDATE_REPOSITORY
+
+        # pipelineId identified the Azure DevOps pipeline and is unused since
+        # updates come from GitHub Releases; it stays for the callers.
         self.pipelineId = pipelineId
         self.currentBuildId = buildId
         self.currentBranch = currentBranch
-        self.latestBuildUrl = QUrl(f"https://dev.azure.com/{self.organization}/{self.project}/_apis/build/builds" +
-                        f"?definitions={self.pipelineId}&branchName={self.masterBranch}&statusFilter=succeeded&$top=1&api-version=7.0")
+        self.currentVersion = currentVersion
+        self.repositoryOwner, self.repositoryName = repository.split("/")
+        self.channel = select_channel(currentBranch)
+        self.latestBuildUrl = QUrl(release_url(repository, self.channel))
+
+    @Slot(result=str)
+    def getRepositoryOwner(self) -> str:
+        return self.repositoryOwner
+
+    @Slot(result=str)
+    def getRepositoryName(self) -> str:
+        return self.repositoryName
 
     def requiresRoot(self, appDir):
         return not os.access(appDir, os.R_OK | os.W_OK)
@@ -421,6 +557,8 @@ class UpdaterModel(QObject):
         self.setProxy()
 
         req = QNetworkRequest(self.latestBuildUrl)
+        req.setRawHeader(b"Accept", b"application/vnd.github+json")
+        req.setRawHeader(b"User-Agent", USER_AGENT)
         reply = self.manager.get(req)
         reply.finished.connect(lambda: self.checkForUpdateRequestFinished(reply))
 
@@ -440,18 +578,16 @@ class UpdaterModel(QObject):
 
         try:
             body = bytes(reply.readAll()).decode(errors="ignore")
-            data = json.loads(body)
-            logging.debug(f"Fetched builds: {json.dumps(data)}")
-            if "value" in data and len(data["value"]) > 0:
-                latestBuild = data["value"][0]
-                latestBuildId = str(latestBuild.get("id", ""))
+            release = json.loads(body)
+            logging.debug(f"Fetched release: {json.dumps(release)}")
 
-            if (int(latestBuildId) > int(self.currentBuildId)) or (self.currentBranch != self.masterBranch):
-                logging.info(f"New update available, build id: {latestBuildId}")
-                self.newBuildFound.emit(latestBuildId)
+            newTag = evaluate_update(self.channel, release, self.currentVersion,
+                                     self.currentBuildId, self.currentBranch)
+            if newTag:
+                logging.info(f"New update available on the {self.channel} channel: {newTag}")
             else:
                 logging.info("No new update available")
-                self.newBuildFound.emit("")
+            self.newBuildFound.emit(newTag)
         except Exception as e:
             logging.error(f"Failed in update check: {e}")
             self.newBuildError.emit()

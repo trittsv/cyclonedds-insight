@@ -20,7 +20,8 @@ macOS, and Windows. There is no web frontend or installable Python project packa
 | `src/updater.py`, `src/models/updater_model.py` | Standalone updater entry point and update/download logic |
 | `resources.qrc`, `res/`, `main.spec` | Embedded resources, platform assets, and PyInstaller bundle configuration |
 | `docs/manual/` | Sphinx/reStructuredText user and installation manuals |
-| `.azure/`, `azure-pipelines.yml` | Cross-platform builds, packaging, and tag-triggered releases |
+| `.github/workflows/build.yml` | Cross-platform builds, tests, packaging, the rolling `nightly` prerelease, and tag-triggered draft releases |
+| `.azure/`, `azure-pipelines.yml` | Legacy Azure DevOps builds, kept during the transition to GitHub Actions (see below) |
 
 Trace feature changes through the relevant view, model, and DDS/helper code.
 Keep DDS operations and data transformation in Python; use QML for presentation,
@@ -50,7 +51,7 @@ in editable mode. Installing `requirements.txt` alone is insufficient.
   behavior changes and keep the suite passing; CI runs it on all three platforms
   before packaging and publishes test results and coverage (`.coveragerc`).
 - The scripts require Python, Git, CMake, and a native compiler. Windows installer
-  creation additionally requires Inno Setup. Consult `.azure/templates/build-insight.yml`
+  creation additionally requires Inno Setup. Consult `.github/workflows/build.yml`
   for the full build sequence and platform packaging steps.
 - CI currently selects Python 3.10. Preserve compatibility with that configured
   baseline unless changing the supported runtime and CI is part of the task.
@@ -132,7 +133,16 @@ before the first CycloneDDS import in the entry points.
   as `CycloneDDS Insight` contain spaces. Check both source and frozen execution
   when changing file lookup, subprocesses, native libraries, or IDL compilation;
   frozen execution uses `sys._MEIPASS` and bundled `idlc`/`_idlpy` libraries.
-- Keep related changes aligned across `build.sh`, `build.bat`, the Azure build
+- The updater (`src/models/updater_model.py`) reads GitHub Releases: tag builds
+  follow `releases/latest`, all other builds the `nightly` prerelease, whose body
+  carries `build-id:`, `version:` and `commit:` lines written by the workflow.
+  Asset names `cyclonedds-insight-<version>-{linux,macos,windows}-x64.{tar.gz,exe}`
+  are shared by the workflow and the updater; change them together. Installs
+  built by Azure DevOps before the switch still update through Azure, so keep
+  the Azure pipelines (and the retained builds they update to) until the
+  transition is over.
+- Keep related changes aligned across `build.sh`, `build.bat`, the GitHub workflow,
+  the Azure build
   template, and `main.spec`. Linux additionally bundles a standalone `Updater`;
   Windows uses `setup.iss`; Debian packaging uses `create_debian_pkg.sh` and
   `res/debian-pkg/`. `setup_dmg.sh` is a separate macOS packaging helper; current

@@ -1257,7 +1257,7 @@
     </message>
     <!-- update -->
     <message id="update.artifacts.open">
-        <translation>ビルド成果物を開く</translation>
+        <translation>リリースページを開く</translation>
     </message>
     <message id="update.available">
         <translation>新しいバージョンを利用できます</translation>
