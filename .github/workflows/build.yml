@@ -249,6 +249,10 @@ jobs:
           name: packages-${{ matrix.os }}
           path: release-assets/*
           if-no-files-found: error
+          # Only a hand-off to the publish jobs of the same run, which attach
+          # the files to the GitHub release; branch and pull request builds
+          # stay downloadable from the run page for one day.
+          retention-days: 1
 
   publish-nightly:
     name: Publish nightly prerelease
