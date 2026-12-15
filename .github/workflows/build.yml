@@ -49,6 +49,10 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      # Codecov logs in with GitHub OIDC instead of a stored token.
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -143,6 +147,18 @@ jobs:
             python -m coverage report --format=markdown >> "${GITHUB_STEP_SUMMARY}" || true
           fi
 
+      # Coverage is the same on every platform, so upload it once, as
+      # cyclonedds-rust does. Pull requests from forks upload without a token.
+      # Forks of this repository are not set up on Codecov, so skip it there.
+      - name: Upload coverage to Codecov
+        if: runner.os == 'Linux' && github.repository == 'eclipse-cyclonedds/cyclonedds-insight'
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          files: coverage.xml
+          fail_ci_if_error: true
+
+      # Coverage history lives on Codecov; this copy is only for inspecting a run.
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v7
@@ -152,6 +168,7 @@ jobs:
             test-results.xml
             coverage.xml
           if-no-files-found: ignore
+          retention-days: 1
 
       - name: Generate build_info.py
         shell: bash

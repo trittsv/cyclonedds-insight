@@ -49,7 +49,7 @@ in editable mode. Installing `requirements.txt` alone is insufficient.
   `pytest.ini` puts `src/` and `tests/` on the import path and `tests/conftest.py`
   selects the offscreen Qt platform. Add or update tests in `tests/` with
   behavior changes and keep the suite passing; CI runs it on all three platforms
-  before packaging and publishes test results and coverage (`.coveragerc`).
+  before packaging and uploads coverage (`.coveragerc`) to Codecov.
 - The scripts require Python, Git, CMake, and a native compiler. Windows installer
   creation additionally requires Inno Setup. Consult `.github/workflows/build.yml`
   for the full build sequence and platform packaging steps.

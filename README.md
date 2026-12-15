@@ -2,6 +2,7 @@
 [![License](https://img.shields.io/badge/License-EPL%202.0-blue)](https://choosealicense.com/licenses/epl-2.0/)
 [![License](https://img.shields.io/badge/License-EDL%201.0-blue)](https://choosealicense.com/licenses/edl-1.0/)
 [![Community](https://img.shields.io/badge/discord-join%20community-5865f2)](https://discord.gg/BkRYQPpZVV)
+[![Code Coverage](https://codecov.io/gh/eclipse-cyclonedds/cyclonedds-insight/graph/badge.svg)](https://codecov.io/github/eclipse-cyclonedds/cyclonedds-insight)
 
 
 # CycloneDDS Insight
@@ -40,8 +41,8 @@ Features:
 For windows use the `.bat` alternatives.
 
 The CI pipeline (`.github/workflows/build.yml`) runs the unit tests on Linux,
-macOS and Windows before packaging and uploads the test results and the
-coverage report. Pushes to `master` refresh the `nightly` prerelease and
+macOS and Windows before packaging and uploads the Linux coverage report to
+[Codecov](https://codecov.io/github/eclipse-cyclonedds/cyclonedds-insight). Pushes to `master` refresh the `nightly` prerelease and
 version tags create a draft release; the in-app updater downloads from these
 GitHub Releases. The Azure DevOps pipelines (`azure-pipelines.yml`, `.azure/`)
 still run during the transition so that installs which predate the GitHub
