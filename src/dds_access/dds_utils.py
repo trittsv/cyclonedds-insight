@@ -24,9 +24,15 @@ import re
 from pathlib import Path
 
 
-HOSTNAMES     = ["__Hostname",    "dds.sys_info.hostname", "fastdds.physical_data.host"]
-PROCESS_NAMES = ["__ProcessName", "dds.sys_info.executable_filepath", "fastdds.application.id"]
-PIDS          = ["__Pid",         "dds.sys_info.process_id", "fastdds.physical_data.process"]
+# Filled in by Insight for OpenSplice participants that do not announce them,
+# see OpenspliceIdentity. Last in the lists, so announced values always win.
+INFERRED_HOSTNAME     = "insight.inferred.hostname"
+INFERRED_PROCESS_NAME = "insight.inferred.process_name"
+INFERRED_PID          = "insight.inferred.pid"
+
+HOSTNAMES     = ["__Hostname",    "dds.sys_info.hostname", "fastdds.physical_data.host", INFERRED_HOSTNAME]
+PROCESS_NAMES = ["__ProcessName", "dds.sys_info.executable_filepath", "fastdds.application.id", INFERRED_PROCESS_NAME]
+PIDS          = ["__Pid",         "dds.sys_info.process_id", "fastdds.physical_data.process", INFERRED_PID]
 ADDRESSES     = ["__NetworkAddresses"]
 DEBUG_MONITORS = ["__DebugMonitor"]
 
@@ -144,6 +150,46 @@ def getHostname(p: Optional[DcpsParticipant]):
                     logging.error(f"Failed to decode Userdata for hostname: {str(e)}")
 
     return hostnameRaw
+
+
+def inferOpenspliceIdentity(participants: dict, participant: DcpsParticipant) -> List[DcpsParticipant]:
+    """OpenSplice announces host and process only on some participants of a
+    process, but all participants of one process share the first GUID bytes.
+    Participants that announce neither take them from one of the same process
+    that does. Call only for OpenSplice participants. Returns the other
+    participants whose host or process changed."""
+
+    def inferred(p):
+        return p.qos[Policy.Property(INFERRED_HOSTNAME, "")] is not None or \
+               p.qos[Policy.Property(INFERRED_PROCESS_NAME, "")] is not None
+
+    def isMember(p):
+        return inferred(p) or (getHostname(p) == "Unknown" and getProcessName(p) == "Unknown")
+
+    prefix = str(participant.key)[:8]
+    group = [p for key, p in participants.items() if key.startswith(prefix)]
+    sources = [p for p in group if not isMember(p)]
+    if not sources:
+        return []
+    # Prefer a participant that announces the host.
+    source = next((p for p in sources if getHostname(p) != "Unknown"), sources[0])
+
+    # A new member only needs its own values, a new source updates all members.
+    members = [participant] if isMember(participant) else [p for p in group if isMember(p)]
+    changed = []
+    for member in members:
+        before = (getHostname(member), getAppName(member))
+        values = ((INFERRED_HOSTNAME, getHostname(source)),
+                  (INFERRED_PROCESS_NAME, getProcessName(source)),
+                  (INFERRED_PID, getProperty(source, PIDS)))
+        # "Unknown" counts as not set; it only overwrites a value of an earlier source.
+        policies = [Policy.Property(name, value) for name, value in values
+                    if value != "Unknown" or member.qos[Policy.Property(name, "")] is not None]
+        if policies:
+            member.qos += Qos(*policies)
+        if member is not participant and (getHostname(member), getAppName(member)) != before:
+            changed.append(member)
+    return changed
 
 
 def isVendorCycloneDDS(p: Optional[DcpsParticipant]) -> bool:

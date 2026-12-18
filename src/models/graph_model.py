@@ -208,6 +208,7 @@ class GraphModel(QAbstractItemModel):
 
         # From dds_data to self
         self.dds_data.new_participant_signal.connect(self.newParticipantSlot, Qt.ConnectionType.QueuedConnection)
+        self.dds_data.update_participant_signal.connect(self.newParticipantSlot, Qt.ConnectionType.QueuedConnection)
         self.dds_data.removed_participant_signal.connect(self.removedParticipantSlot, Qt.ConnectionType.QueuedConnection)
         self.dds_data.response_participants_signal.connect(self.response_participants_slot, Qt.ConnectionType.QueuedConnection)
         self.dds_data.new_domain_signal.connect(self.newDomainSlot, Qt.ConnectionType.QueuedConnection)

@@ -22,7 +22,7 @@ import gc
 import json
 
 from dds_access.builtin_observer import BuiltInObserver
-from dds_access.dds_utils import getDataType
+from dds_access.dds_utils import getDataType, isLikelyOpensplice, inferOpenspliceIdentity
 from dds_access.dds_qos import qos_match, dds_qos_policy_id
 from dds_access.datatypes.entity_type import EntityType
 from utils.singleton import singleton
@@ -144,13 +144,17 @@ class DataDomain:
         self.obs_thread.initializationFailed.connect(on_failure, Qt.ConnectionType.QueuedConnection)
         self.obs_thread.start()
 
-    def add_participant(self, participant: DcpsParticipant):
+    def add_participant(self, participant: DcpsParticipant) -> List[DcpsParticipant]:
+        """Returns other participants whose host or process changed."""
         self.participants[str(participant.key)] = participant
         if str(participant.key) in self.pending_participant_updates:
             self.update_participant(self.pending_participant_updates[str(participant.key)])
             del self.pending_participant_updates[str(participant.key)]
         for topic in self.topics.keys():
             self.topics[topic].link_participant(participant)
+        if isLikelyOpensplice(participant):
+            return inferOpenspliceIdentity(self.participants, participant)
+        return []
 
     def update_participant(self, update_participant: DcpsParticipant) -> Optional[DcpsParticipant]:
         if str(update_participant.key) in self.participants:
@@ -421,8 +425,10 @@ class DdsData(QObject):
         logging.debug(f"Add domain participant {str(participant.key)}")
 
         if domain_id in self.the_domains:
-            self.the_domains[domain_id].add_participant(participant)
+            changed = self.the_domains[domain_id].add_participant(participant)
             self.new_participant_signal.emit(domain_id, participant)
+            for other in changed:
+                self.update_participant_signal.emit(domain_id, other)
 
     @Slot(int, DcpsParticipant)
     def remove_domain_participant(self, domain_id: int, participant: DcpsParticipant):
@@ -437,7 +443,11 @@ class DdsData(QObject):
         if domain_id in self.the_domains:
             updated = self.the_domains[domain_id].update_participant(participant_update)
             if updated:
+                # Updates only come from OpenSplice.
+                changed = inferOpenspliceIdentity(self.the_domains[domain_id].participants, updated)
                 self.update_participant_signal.emit(domain_id, updated)
+                for other in changed:
+                    self.update_participant_signal.emit(domain_id, other)
 
     @Slot(int, DcpsEndpoint, EntityType)
     def add_endpoint(self, domain_id: int, endpoint: DcpsEndpoint, entity_type: EntityType):
